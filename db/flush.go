@@ -29,6 +29,9 @@ func (l *Loader) Flush(ctx context.Context, outputModuleHash string, cursor *sin
 			zap.Int("max_retries", l.maxFlushRetries),
 			zap.Error(lastErr),
 		)
+		if ctx.Err() != nil {
+			return 0, fmt.Errorf("failed to flush, not retrying after %w: %w", ctx.Err(), lastErr)
+		}
 		if attempt < l.maxFlushRetries-1 {
 			time.Sleep(l.sleepBetweenFlushRetries)
 		}
@@ -37,9 +40,18 @@ func (l *Loader) Flush(ctx context.Context, outputModuleHash string, cursor *sin
 	return 0, fmt.Errorf("failed to flush after %d attempts: %w", l.maxFlushRetries, lastErr)
 }
 
+// withoutDeadline is canceled when the context it wraps is, deadline included, but does not tell about the deadline.
+type withoutDeadline struct{ context.Context }
+
+func (withoutDeadline) Deadline() (deadline time.Time, ok bool) { return time.Time{}, false }
+
 // attemptFlush performs a single attempt at flushing data to the database
 func (l *Loader) attemptFlush(ctx context.Context, outputModuleHash string, cursor *sink.Cursor, lastFinalBlock uint64) (rowFlushedCount int, err error) {
-	ctx = clickhouse.Context(ctx, clickhouse.WithStdAsync(false))
+	// The cursor is written as an asynchronous insert, and the table keeps the last row inserted. ClickHouse only keeps
+	// asynchronous inserts in order when they have the same settings, and the driver turns the deadline of a context into
+	// one (max_execution_time). Hide it, otherwise the cursor of a flush that has a deadline can be written before the one
+	// of the flush just before it, which then wins: the sink would resume from there and insert the same rows again.
+	ctx = clickhouse.Context(withoutDeadline{ctx}, clickhouse.WithStdAsync(false))
 	tx, err := l.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to begin db transaction: %w", err)

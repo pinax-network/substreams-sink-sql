@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -28,6 +29,7 @@ var sinkRunCmd = Command(sinkRunE,
 		AddCommonSinkerFlags(flags)
 
 		flags.Int("undo-buffer-size", 0, "If non-zero, handling of reorgs in the database is disabled. Instead, a buffer is introduced to only process a blocks once it has been confirmed by that many blocks, introducing a latency but slightly reducing the load on the database when close to head.")
+		flags.Bool("drain-undo-buffer-on-stop", false, "When the sink is stopped (SIGINT, SIGTERM), also write the blocks still held in the undo buffer, so that it resumes from the last block received and the Substreams server can reuse the stores it saved at that block. If one of those blocks is forked out while the sink is down, its rows stay in the database. No effect if 'undo-buffer-size' is 0.")
 		flags.Int("batch-block-flush-interval", 1_000, "When in catch up mode, flush every N blocks or after batch-row-flush-interval, whichever comes first. Set to 0 to disable and only use batch-row-flush-interval. Ineffective if the sink is now in the live portion of the chain where only 'live-block-flush-interval' applies.")
 		flags.Int("batch-row-flush-interval", 100_000, "When in catch up mode, flush every N rows or after batch-block-flush-interval, whichever comes first. Set to 0 to disable and only use batch-block-flush-interval. Ineffective if the sink is now in the live portion of the chain where only 'live-block-flush-interval' applies.")
 		flags.Int("live-block-flush-interval", 1, "When processing in live mode, flush every N blocks.")
@@ -96,6 +98,11 @@ func sinkRunE(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	sinkOptions := []sink.Option{sink.WithIdleTimeout(idleTimeoutDuration)}
+	if sflags.MustGetBool(cmd, "drain-undo-buffer-on-stop") {
+		sinkOptions = append(sinkOptions, sink.WithDrainUndoBufferOnStop())
+	}
+
 	sink, err := sink.NewFromViper(
 		cmd,
 		supportedOutputTypes,
@@ -105,7 +112,7 @@ func sinkRunE(cmd *cobra.Command, args []string) error {
 		blockRange,
 		zlog,
 		tracer,
-		sink.WithIdleTimeout(idleTimeoutDuration),
+		sinkOptions...,
 	)
 	if err != nil {
 		return fmt.Errorf("new base sinker: %w", err)
@@ -128,5 +135,13 @@ func sinkRunE(cmd *cobra.Command, args []string) error {
 
 	app.SuperviseAndStart(postgresSinker)
 
-	return app.WaitForTermination(zlog, 0*time.Second, 30*time.Second)
+	err = app.WaitForTermination(zlog, 0*time.Second, 30*time.Second)
+
+	// When stopped, the sinker is terminated before its final flush: exiting now would cut it short
+	awaitCtx, cancel := context.WithTimeout(context.Background(), sinker.RunStopTimeout)
+	defer cancel()
+	if awaitErr := postgresSinker.AwaitRun(awaitCtx); err == nil {
+		err = awaitErr
+	}
+	return err
 }

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+* Fixed the final flush when the sink is stopped (SIGINT, SIGTERM). It always failed on a canceled context, and the process did not wait for it, so the blocks handled since the last flush were processed again after every restart. The sink now takes up to 40s to exit: on Kubernetes, set `terminationGracePeriodSeconds` above that.
+
+* Added `--drain-undo-buffer-on-stop` (default false) to also write the blocks held in the undo buffer when the sink is stopped, so that it resumes from the last block received.
+
 * Bumped `github.com/AfterShip/clickhouse-sql-parser` to v0.4.9 to add support for `REFRESH` expressions when creating materialized views.
 * Improved batch block flush logic to flush after a certain number of blocks instead of taking by modulo.
 

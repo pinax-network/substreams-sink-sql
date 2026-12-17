@@ -134,7 +134,7 @@ func (s *GenerateCSVSinker) Run(ctx context.Context) {
 	s.OnTerminating(func(_ error) {
 		s.Sinker.Shutdown(nil)
 		s.stats.LogNow()
-		s.logger.Info("csv sinker terminating", zap.Stringer("last_block_written", s.stats.lastBlock))
+		s.logger.Info("csv sinker terminating", zap.Stringer("last_block_written", s.stats.LastBlock()))
 		s.stats.Close()
 		s.stateStore.Shutdown(nil)
 		s.closeAllFileBundlers()
