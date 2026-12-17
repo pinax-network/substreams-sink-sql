@@ -49,6 +49,11 @@ type Loader struct {
 	maxFlushRetries          int
 	sleepBetweenFlushRetries time.Duration
 
+	// mergeGroup numbers the blocks whose operations can be merged with each other while they wait for a flush, see
+	// entryKey: consecutive final blocks, or a single reversible block, which is then mergeGroupBlock.
+	mergeGroup      uint64
+	mergeGroupBlock *uint64
+
 	logger *zap.Logger
 	tracer logging.Tracer
 

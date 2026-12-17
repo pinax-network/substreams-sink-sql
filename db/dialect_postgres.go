@@ -254,6 +254,10 @@ func (d postgresDialect) AllowPkDuplicates() bool {
 	return false
 }
 
+func (d postgresDialect) AsyncCursorUpdate() bool {
+	return false
+}
+
 func (d postgresDialect) CreateUser(tx Tx, ctx context.Context, l *Loader, username string, password string, database string, readOnly bool) error {
 	user, pass, db := EscapeIdentifier(username), password, EscapeIdentifier(database)
 	var q string

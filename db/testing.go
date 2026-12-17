@@ -80,6 +80,9 @@ func (t *TestTx) Commit() error {
 }
 
 func (t *TestTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	t.queries = append(t.queries, query)
 	return &testResult{}, nil
 }

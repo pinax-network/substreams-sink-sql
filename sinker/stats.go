@@ -1,6 +1,7 @@
 package sinker
 
 import (
+	"sync"
 	"time"
 
 	"github.com/streamingfast/bstream"
@@ -17,13 +18,15 @@ type Stats struct {
 	dbFlushAvgDuration *dmetrics.AvgDurationCounter
 	flushedRows        *dmetrics.ValueFromMetric
 	dbFlushedRowsRate  *dmetrics.AvgRatePromCounter
-	lastBlock          bstream.BlockRef
-	lastBlockTime      time.Time
-	runningFromTier1   bool
 	logger             *zap.Logger
 
-	bufferedRows  int
-	lastFlushTime time.Time
+	// Blocks are recorded by the stream while the stats are logged periodically and on stop
+	mu               sync.Mutex
+	lastBlock        bstream.BlockRef
+	lastBlockTime    time.Time
+	runningFromTier1 bool
+	bufferedRows     int
+	lastFlushTime    time.Time
 }
 
 func NewStats(logger *zap.Logger) *Stats {
@@ -42,30 +45,46 @@ func NewStats(logger *zap.Logger) *Stats {
 }
 
 func (s *Stats) RecordBlock(block bstream.BlockRef) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.lastBlock = block
 }
 
+func (s *Stats) LastBlock() bstream.BlockRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastBlock
+}
+
 func (s *Stats) RecordRunningFromTier1(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.runningFromTier1 = v
 }
 
 func (s *Stats) RecordBlockTime(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.lastBlockTime = t
 }
 
 func (s *Stats) RecordFlush(duration time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.lastFlushTime = time.Now()
 	s.bufferedRows = 0
 	s.dbFlushAvgDuration.AddDuration(duration)
 }
 
 func (s *Stats) UpdateBufferedRows(count int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.bufferedRows = count
 }
 
 func (s *Stats) Start(each time.Duration, cursor *sink.Cursor) {
 	if !cursor.IsBlank() {
-		s.lastBlock = cursor.Block()
+		s.RecordBlock(cursor.Block())
 	}
 
 	if s.IsTerminating() || s.IsTerminated() {
@@ -88,6 +107,8 @@ func (s *Stats) Start(each time.Duration, cursor *sink.Cursor) {
 }
 
 func (s *Stats) LogNow() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// Logging fields order is important as it affects the final rendering, we carefully ordered
 	// them so the development logs looks nicer.
 	fields := []zap.Field{

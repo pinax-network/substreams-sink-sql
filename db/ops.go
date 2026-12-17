@@ -13,7 +13,7 @@ import (
 // check before with HasTable()
 func (l *Loader) Insert(tableName string, primaryKey map[string]string, data map[string]string, blockNum uint64, reversibleBlockNum *uint64) error {
 	uniqueID := createRowUniqueID(primaryKey)
-	entryKey := l.insertEntryKey(uniqueID, blockNum)
+	entryKey := l.insertEntryKey(uniqueID, blockNum, reversibleBlockNum)
 
 	if l.tracer.Enabled() {
 		l.logger.Debug("processing insert operation", zap.String("table_name", tableName), zap.String("primary_key", uniqueID), zap.Int("field_count", len(data)))
@@ -61,15 +61,34 @@ func (l *Loader) Insert(tableName string, primaryKey map[string]string, data map
 // inserts the same rows as a flush after every block would, and materialized views see all of
 // them whatever the flush interval. A key written twice in one block still keeps only its last
 // write. A block number has no "@", so two keys cannot collide.
-//
-// Other dialects keep a single operation per primary key for the whole flush, which the later
-// operations on that key merge into or replace.
-func (l *Loader) insertEntryKey(uniqueID string, blockNum uint64) string {
+func (l *Loader) insertEntryKey(uniqueID string, blockNum uint64, reversibleBlockNum *uint64) string {
 	if !l.getDialect().OnlyInserts() {
-		return uniqueID
+		return l.entryKey(uniqueID, reversibleBlockNum)
 	}
 
 	return uniqueID + "@" + strconv.FormatUint(blockNum, 10)
+}
+
+// entryKey returns the key under which an operation waits for the next flush, for the dialects
+// that merge the operations on a primary key: operations with the same key are merged.
+//
+// When the database handles reorgs, a reversible block is never merged with another block. Undoing
+// it must leave the operations of the blocks before it as they were, and the history only tells
+// the value that a row had before an operation, not before each of the blocks merged into it.
+func (l *Loader) entryKey(uniqueID string, reversibleBlockNum *uint64) string {
+	if !l.handleReorgs {
+		return uniqueID
+	}
+
+	// Blocks come in order, so a new group never has to be flushed before an older one
+	sameBlock := reversibleBlockNum == l.mergeGroupBlock ||
+		(reversibleBlockNum != nil && l.mergeGroupBlock != nil && *reversibleBlockNum == *l.mergeGroupBlock)
+	if !sameBlock {
+		l.mergeGroup++
+		l.mergeGroupBlock = reversibleBlockNum
+	}
+
+	return uniqueID + "@" + strconv.FormatUint(l.mergeGroup, 10)
 }
 
 func (l *Loader) Upsert(tableName string, primaryKey map[string]string, data map[string]string, blockNum uint64, reversibleBlockNum *uint64) error {
@@ -78,6 +97,7 @@ func (l *Loader) Upsert(tableName string, primaryKey map[string]string, data map
 	}
 
 	uniqueID := createRowUniqueID(primaryKey)
+	entryKey := l.entryKey(uniqueID, reversibleBlockNum)
 	if l.tracer.Enabled() {
 		l.logger.Debug("processing upsert operation", zap.String("table_name", tableName), zap.String("primary_key", uniqueID), zap.Int("field_count", len(data)))
 	}
@@ -107,13 +127,13 @@ func (l *Loader) Upsert(tableName string, primaryKey map[string]string, data map
 		}
 	}
 
-	if op, found := entry.Get(uniqueID); found {
+	if op, found := entry.Get(entryKey); found {
 		if l.tracer.Enabled() {
 			l.logger.Debug("primary key entry already exist for table, merging fields together", zap.String("primary_key", uniqueID), zap.String("table_name", tableName))
 		}
 
 		if op.opType == OperationTypeDelete {
-			entry.Set(uniqueID, l.newUpsertOperation(table, primaryKey, data, reversibleBlockNum))
+			entry.Set(entryKey, l.newUpsertOperation(table, primaryKey, data, reversibleBlockNum))
 			return nil
 		}
 
@@ -123,7 +143,7 @@ func (l *Loader) Upsert(tableName string, primaryKey map[string]string, data map
 		if op.opType != OperationTypeInsert {
 			op.opType = OperationTypeUpsert
 		}
-		entry.Set(uniqueID, op)
+		entry.Set(entryKey, op)
 		return nil
 	}
 
@@ -131,7 +151,7 @@ func (l *Loader) Upsert(tableName string, primaryKey map[string]string, data map
 		l.logger.Debug("primary key entry never existed for table, adding upsert operation", zap.String("primary_key", uniqueID), zap.String("table_name", tableName))
 	}
 
-	entry.Set(uniqueID, l.newUpsertOperation(table, primaryKey, data, reversibleBlockNum))
+	entry.Set(entryKey, l.newUpsertOperation(table, primaryKey, data, reversibleBlockNum))
 	l.entriesCount++
 	return nil
 }
@@ -187,6 +207,7 @@ func (l *Loader) Update(tableName string, primaryKey map[string]string, data map
 	}
 
 	uniqueID := createRowUniqueID(primaryKey)
+	entryKey := l.entryKey(uniqueID, reversibleBlockNum)
 	if l.tracer.Enabled() {
 		l.logger.Debug("processing update operation", zap.String("table_name", tableName), zap.String("primary_key", uniqueID), zap.Int("field_count", len(data)))
 	}
@@ -210,7 +231,7 @@ func (l *Loader) Update(tableName string, primaryKey map[string]string, data map
 		l.entries.Set(tableName, entry)
 	}
 
-	if op, found := entry.Get(uniqueID); found {
+	if op, found := entry.Get(entryKey); found {
 		if op.opType == OperationTypeDelete {
 			return fmt.Errorf("attempting to update an object with primary key %q, that schedule to be deleted", primaryKey)
 		}
@@ -220,7 +241,7 @@ func (l *Loader) Update(tableName string, primaryKey map[string]string, data map
 		}
 
 		op.mergeData(data)
-		entry.Set(uniqueID, op)
+		entry.Set(entryKey, op)
 		return nil
 	} else {
 		l.entriesCount++
@@ -230,7 +251,7 @@ func (l *Loader) Update(tableName string, primaryKey map[string]string, data map
 		l.logger.Debug("primary key entry never existed for table, adding update operation", zap.String("primary_key", uniqueID), zap.String("table_name", tableName))
 	}
 
-	entry.Set(uniqueID, l.newUpdateOperation(table, primaryKey, data, reversibleBlockNum))
+	entry.Set(entryKey, l.newUpdateOperation(table, primaryKey, data, reversibleBlockNum))
 	return nil
 }
 
@@ -242,6 +263,7 @@ func (l *Loader) Delete(tableName string, primaryKey map[string]string, reversib
 	}
 
 	uniqueID := createRowUniqueID(primaryKey)
+	entryKey := l.entryKey(uniqueID, reversibleBlockNum)
 	if l.tracer.Enabled() {
 		l.logger.Debug("processing delete operation", zap.String("table_name", tableName), zap.String("primary_key", uniqueID))
 	}
@@ -265,7 +287,7 @@ func (l *Loader) Delete(tableName string, primaryKey map[string]string, reversib
 		l.entries.Set(tableName, entry)
 	}
 
-	if _, found := entry.Get(uniqueID); !found {
+	if _, found := entry.Get(entryKey); !found {
 		if l.tracer.Enabled() {
 			l.logger.Debug("primary key entry never existed for table", zap.String("primary_key", uniqueID), zap.String("table_name", tableName))
 		}
@@ -277,6 +299,6 @@ func (l *Loader) Delete(tableName string, primaryKey map[string]string, reversib
 		l.logger.Debug("adding deleting operation", zap.String("primary_key", uniqueID), zap.String("table_name", tableName))
 	}
 
-	entry.Set(uniqueID, l.newDeleteOperation(table, primaryKey, reversibleBlockNum))
+	entry.Set(entryKey, l.newDeleteOperation(table, primaryKey, reversibleBlockNum))
 	return nil
 }

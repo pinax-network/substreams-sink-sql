@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -119,4 +120,34 @@ func TestInsertKeepsARowPerBlockForInsertOnlyDialects(t *testing.T) {
 		{"sender11", "1234", "receiver"},
 		{"sender12-last", "1234", "receiver"},
 	}, rows)
+}
+
+func TestOperationsOfReversibleBlocksAreNotMerged(t *testing.T) {
+	upsertBlocks := func(t *testing.T, handleReorgs bool) (senders []string) {
+		l, err := NewLoader("psql://x:5432/x", 0, 0, 0, OnModuleHashMismatchIgnore, &handleReorgs, zlog, tracer)
+		require.NoError(t, err)
+		l.tables = TestTables("testschema")
+
+		// Blocks 12 and 13 can still be undone when they are received, while blocks 14 and 15 are final already
+		for _, block := range []struct {
+			num        uint64
+			reversible bool
+		}{{10, false}, {11, false}, {12, true}, {12, true}, {13, true}, {14, false}, {15, false}} {
+			var reversibleBlockNum *uint64
+			if block.reversible {
+				reversibleBlockNum = &block.num
+			}
+			require.NoError(t, l.Upsert("xfer", map[string]string{"id": "1"}, map[string]string{"from": fmt.Sprint(block.num)}, block.num, reversibleBlockNum))
+		}
+
+		entries, found := l.entries.Get("xfer")
+		require.True(t, found)
+		for entry := entries.Oldest(); entry != nil; entry = entry.Next() {
+			senders = append(senders, entry.Value.data["from"])
+		}
+		return senders
+	}
+
+	assert.Equal(t, []string{"11", "12", "13", "15"}, upsertBlocks(t, true))
+	assert.Equal(t, []string{"15"}, upsertBlocks(t, false), "with an undo buffer, the database never handles an undo")
 }

@@ -20,6 +20,14 @@ import (
 
 const BLOCK_FLUSH_INTERVAL_DISABLED = 0
 
+// FinalFlushTimeout bounds the flush of the blocks handled so far when the sinker is stopped.
+const FinalFlushTimeout = 30 * time.Second
+
+// RunStopTimeout is how long to wait for Run to return once the sinker is stopped, see [SQLSinker.AwaitRun]. It
+// covers draining the undo buffer (10s at most) and the final flush. On Kubernetes, terminationGracePeriodSeconds
+// must be above it, otherwise the pod can be killed in the middle of that flush.
+const RunStopTimeout = FinalFlushTimeout + 10*time.Second
+
 type SQLSinker struct {
 	*shutter.Shutter
 	*sink.Sinker
@@ -30,9 +38,13 @@ type SQLSinker struct {
 
 	stats                      *Stats
 	lastAppliedBlockNum        *uint64
+	lastFinalBlockHeight       uint64
 	flushedSinceStart          bool
 	manifestPath               string
 	liveDriftReconnectDuration time.Duration
+
+	// runDone is closed when Run returns
+	runDone chan struct{}
 }
 
 func New(sink *sink.Sinker, loader *db.Loader, logger *zap.Logger, tracer logging.Tracer, manifestPath string, liveDriftReconnectDuration time.Duration) (*SQLSinker, error) {
@@ -48,10 +60,28 @@ func New(sink *sink.Sinker, loader *db.Loader, logger *zap.Logger, tracer loggin
 		lastAppliedBlockNum:        nil,
 		manifestPath:               manifestPath,
 		liveDriftReconnectDuration: liveDriftReconnectDuration,
+		runDone:                    make(chan struct{}),
 	}, nil
 }
 
+// AwaitRun waits for Run, which must have been started, to return or for ctx to be done. It returns the error the
+// stream ended with, if any, including a failure to drain the undo buffer or of the final flush.
+//
+// Stopping the sinker terminates it right away, while Run still has to flush the blocks handled so far. A process
+// must wait here before it exits, or it cuts that flush short. A failure at that point also comes too late to be the
+// termination error of the sinker, so it is only reported here.
+func (s *SQLSinker) AwaitRun(ctx context.Context) error {
+	select {
+	case <-s.runDone:
+		return s.Sinker.AwaitRun(ctx)
+	case <-ctx.Done():
+		return fmt.Errorf("sinker did not complete its final flush in time: %w", ctx.Err())
+	}
+}
+
 func (s *SQLSinker) Run(ctx context.Context) {
+	defer close(s.runDone)
+
 	cursor, mistmatchDetected, err := s.loader.GetCursor(ctx, s.OutputModuleHash())
 	if err != nil && !errors.Is(err, db.ErrCursorNotFound) {
 		s.Shutdown(fmt.Errorf("unable to retrieve cursor: %w", err))
@@ -76,7 +106,7 @@ func (s *SQLSinker) Run(ctx context.Context) {
 	s.Sinker.OnTerminating(s.Shutdown)
 	s.OnTerminating(func(err error) {
 		s.stats.LogNow()
-		s.logger.Info("sql sinker terminating", zap.Stringer("last_block_written", s.stats.lastBlock))
+		s.logger.Info("sql sinker terminating", zap.Stringer("last_block_written", s.stats.LastBlock()))
 		s.Sinker.Shutdown(err)
 	})
 
@@ -161,6 +191,7 @@ func (s *SQLSinker) HandleBlockScopedData(ctx context.Context, data *pbsubstream
 	if s.lastAppliedBlockNum == nil {
 		s.lastAppliedBlockNum = &data.Clock.Number
 	}
+	s.lastFinalBlockHeight = data.FinalBlockHeight
 
 	blocksSinceLastFlush := data.Clock.Number - *s.lastAppliedBlockNum
 	if !s.flushedSinceStart {
@@ -280,6 +311,9 @@ func (s *SQLSinker) applyDatabaseChanges(dbChanges *pbdatabase.DatabaseChanges, 
 }
 
 func (s *SQLSinker) HandleBlockRangeCompletion(ctx context.Context, cursor *sink.Cursor) error {
+	if ctx.Err() != nil {
+		return s.flushOnStop(ctx, cursor)
+	}
 
 	s.logger.Info("stream completed, flushing to database", zap.Stringer("block", cursor.Block()))
 	_, err := s.loader.Flush(ctx, s.OutputModuleHash(), cursor, cursor.Block().Num())
@@ -290,8 +324,50 @@ func (s *SQLSinker) HandleBlockRangeCompletion(ctx context.Context, cursor *sink
 	return nil
 }
 
+// flushOnStop saves the blocks handled since the last flush when the sinker is stopped, so that it resumes from the
+// last one. The context it gets is canceled already.
+func (s *SQLSinker) flushOnStop(ctx context.Context, cursor *sink.Cursor) error {
+	if s.lastAppliedBlockNum == nil {
+		s.logger.Info("stream stopped before any block was handled, nothing to flush")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FinalFlushTimeout)
+	defer cancel()
+
+	s.logger.Info("stream stopped, flushing to database", zap.Stringer("block", cursor.Block()))
+	flushStart := time.Now()
+
+	// Unlike at the end of a range, the last block can still be reverted: using it as the final block would prune the
+	// history needed to handle its undo after the restart.
+	rowFlushedCount, err := s.loader.Flush(ctx, s.OutputModuleHash(), cursor, s.lastFinalBlockHeight)
+	if err != nil {
+		return fmt.Errorf("failed to flush %s block on stop: %w", cursor.Block(), err)
+	}
+
+	// The process can be replaced as soon as it exits, and the new one must not resume from an older cursor
+	if err := s.loader.AwaitCursor(ctx, s.OutputModuleHash(), cursor); err != nil {
+		return fmt.Errorf("flushed %s block on stop: %w", cursor.Block(), err)
+	}
+
+	s.logger.Info("flushed to database on stop",
+		zap.Stringer("block", cursor.Block()),
+		zap.Int("row_count", rowFlushedCount),
+		zap.Duration("took", time.Since(flushStart)),
+	)
+	return nil
+}
+
 func (s *SQLSinker) HandleBlockUndoSignal(ctx context.Context, data *pbsubstreamsrpc.BlockUndoSignal, cursor *sink.Cursor) error {
-	return s.loader.Revert(ctx, s.OutputModuleHash(), cursor, data.LastValidBlock.Number)
+	lastValidBlockNum := data.LastValidBlock.Number
+	if err := s.loader.Revert(ctx, s.OutputModuleHash(), cursor, lastValidBlockNum, s.lastFinalBlockHeight); err != nil {
+		return err
+	}
+
+	// The blocks that were waiting for a flush are either dropped or flushed
+	s.lastAppliedBlockNum = &lastValidBlockNum
+	s.flushedSinceStart = true
+	return nil
 }
 
 // runningFromTier1 reports whether the given block is being produced by live (tier1)
