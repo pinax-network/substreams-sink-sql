@@ -43,9 +43,8 @@ type SQLSinker struct {
 	manifestPath               string
 	liveDriftReconnectDuration time.Duration
 
-	// runDone is closed when Run returns, finalFlushErr must only be read after that
-	runDone       chan struct{}
-	finalFlushErr error
+	// runDone is closed when Run returns
+	runDone chan struct{}
 }
 
 func New(sink *sink.Sinker, loader *db.Loader, logger *zap.Logger, tracer logging.Tracer, manifestPath string, liveDriftReconnectDuration time.Duration) (*SQLSinker, error) {
@@ -65,16 +64,16 @@ func New(sink *sink.Sinker, loader *db.Loader, logger *zap.Logger, tracer loggin
 	}, nil
 }
 
-// AwaitRun waits for Run, which must have been started, to return or for ctx to be done. It returns the error of
-// the final flush, if any.
+// AwaitRun waits for Run, which must have been started, to return or for ctx to be done. It returns the error the
+// stream ended with, if any, including a failure to drain the undo buffer or of the final flush.
 //
 // Stopping the sinker terminates it right away, while Run still has to flush the blocks handled so far. A process
-// must wait here before it exits, or it cuts that flush short. The flush also comes too late for its error to be
-// the termination error of the sinker, so it is only reported here.
+// must wait here before it exits, or it cuts that flush short. A failure at that point also comes too late to be the
+// termination error of the sinker, so it is only reported here.
 func (s *SQLSinker) AwaitRun(ctx context.Context) error {
 	select {
 	case <-s.runDone:
-		return s.finalFlushErr
+		return s.Sinker.AwaitRun(ctx)
 	case <-ctx.Done():
 		return fmt.Errorf("sinker did not complete its final flush in time: %w", ctx.Err())
 	}
@@ -313,8 +312,7 @@ func (s *SQLSinker) applyDatabaseChanges(dbChanges *pbdatabase.DatabaseChanges, 
 
 func (s *SQLSinker) HandleBlockRangeCompletion(ctx context.Context, cursor *sink.Cursor) error {
 	if ctx.Err() != nil {
-		s.finalFlushErr = s.flushOnStop(ctx, cursor)
-		return s.finalFlushErr
+		return s.flushOnStop(ctx, cursor)
 	}
 
 	s.logger.Info("stream completed, flushing to database", zap.Stringer("block", cursor.Block()))

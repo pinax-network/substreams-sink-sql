@@ -202,4 +202,4 @@ replace github.com/jimsmart/schema => github.com/streamingfast/schema v0.0.0-202
 
 replace github.com/ClickHouse/clickhouse-go/v2 => github.com/YaroShkvorets/clickhouse-go/v2 v2.26.0-sink-sql
 
-replace github.com/streamingfast/substreams-sink => github.com/pinax-network/substreams-sink-go v0.5.12-0.20261217173836-6e737cf171df
+replace github.com/streamingfast/substreams-sink => github.com/pinax-network/substreams-sink-go v0.5.12-0.20261217183433-af4c711eb131

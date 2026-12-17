@@ -2,7 +2,6 @@ package sinker
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -63,16 +62,17 @@ func TestStopBeforeAnyBlock(t *testing.T) {
 }
 
 func TestAwaitRun(t *testing.T) {
-	sinker, err := New(nil, nil, logger, nil, "", 0)
+	s, err := sink.New(sink.SubstreamsModeDevelopment, false, testPackage, testPackage.Modules.Modules[0], []byte("unused"), testClientConfig, logger, nil)
+	require.NoError(t, err)
+	sinker, err := New(s, nil, logger, nil, "", 0)
 	require.NoError(t, err)
 
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, sinker.AwaitRun(expired), context.Canceled, "Run has not returned")
 
-	sinker.finalFlushErr = errors.New("flush failed")
 	close(sinker.runDone)
-	require.EqualError(t, sinker.AwaitRun(context.Background()), "flush failed")
+	require.NoError(t, sinker.AwaitRun(context.Background()), "Run returned before the stream started")
 }
 
 // Stops a sink that streams blocks 1 to 10 with an undo buffer of 3 and flushes every 4 blocks, so that
@@ -86,10 +86,14 @@ func TestClickhouseStopSavesHandledBlocks(t *testing.T) {
 	tests := []struct {
 		name            string
 		options         []sink.Option
+		invalidBlock    uint64
 		expectLastBlock uint64
+		expectErr       string
 	}{
-		{"undo buffer dropped", nil, 7},
-		{"undo buffer drained", []sink.Option{sink.WithDrainUndoBufferOnStop()}, 10},
+		{name: "undo buffer dropped", expectLastBlock: 7},
+		{name: "undo buffer drained", options: []sink.Option{sink.WithDrainUndoBufferOnStop()}, expectLastBlock: 10},
+		// Block 8 fills the second flush, which is done. Nothing is saved after it, and the failure must not go unnoticed.
+		{name: "undo buffer not drained", options: []sink.Option{sink.WithDrainUndoBufferOnStop()}, invalidBlock: 9, expectLastBlock: 8, expectErr: "a table named unknown"},
 	}
 
 	for _, test := range tests {
@@ -103,7 +107,7 @@ func TestClickhouseStopSavesHandledBlocks(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			server := grpc.NewServer()
-			pbsubstreamsrpc.RegisterStreamServer(server, balancesStream{lastBlock: 10})
+			pbsubstreamsrpc.RegisterStreamServer(server, balancesStream{lastBlock: 10, invalidBlock: test.invalidBlock})
 			go server.Serve(listener)
 			t.Cleanup(server.Stop)
 
@@ -130,7 +134,12 @@ func TestClickhouseStopSavesHandledBlocks(t *testing.T) {
 			sinker.Shutdown(nil)
 			awaitCtx, cancel := context.WithTimeout(context.Background(), RunStopTimeout)
 			defer cancel()
-			require.NoError(t, sinker.AwaitRun(awaitCtx))
+			err = sinker.AwaitRun(awaitCtx)
+			if test.expectErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.expectErr)
+			}
 
 			// A flush writes the cursor as an asynchronous insert that it does not wait for
 			time.Sleep(time.Second)
@@ -146,12 +155,15 @@ func TestClickhouseStopSavesHandledBlocks(t *testing.T) {
 }
 
 // balancesStream sends blocks 1 to lastBlock, each setting the balance of "a" to its number, then a progress
-// message, and stays open.
-type balancesStream struct{ lastBlock uint64 }
+// message, and stays open. Block invalidBlock, if not 0, changes a table that does not exist.
+type balancesStream struct{ lastBlock, invalidBlock uint64 }
 
 func (s balancesStream) Blocks(_ *pbsubstreamsrpc.Request, stream grpc.ServerStreamingServer[pbsubstreamsrpc.Response]) error {
 	for num := uint64(1); num <= s.lastBlock; num++ {
 		changes := []*pbdatabase.TableChange{insertRowSinglePK("balances", "a", "block_num", fmt.Sprint(num), "balance", fmt.Sprint(num))}
+		if num == s.invalidBlock {
+			changes[0].Table = "unknown"
+		}
 		block := blockScopedData("db_out", changes, num, 0)
 		if err := stream.Send(&pbsubstreamsrpc.Response{Message: &pbsubstreamsrpc.Response_BlockScopedData{BlockScopedData: block}}); err != nil {
 			return err
