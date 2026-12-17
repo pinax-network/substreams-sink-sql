@@ -345,6 +345,11 @@ func (s *SQLSinker) flushOnStop(ctx context.Context, cursor *sink.Cursor) error 
 		return fmt.Errorf("failed to flush %s block on stop: %w", cursor.Block(), err)
 	}
 
+	// The process can be replaced as soon as it exits, and the new one must not resume from an older cursor
+	if err := s.loader.AwaitCursor(ctx, s.OutputModuleHash(), cursor); err != nil {
+		return fmt.Errorf("flushed %s block on stop: %w", cursor.Block(), err)
+	}
+
 	s.logger.Info("flushed to database on stop",
 		zap.Stringer("block", cursor.Block()),
 		zap.Int("row_count", rowFlushedCount),
@@ -354,7 +359,15 @@ func (s *SQLSinker) flushOnStop(ctx context.Context, cursor *sink.Cursor) error 
 }
 
 func (s *SQLSinker) HandleBlockUndoSignal(ctx context.Context, data *pbsubstreamsrpc.BlockUndoSignal, cursor *sink.Cursor) error {
-	return s.loader.Revert(ctx, s.OutputModuleHash(), cursor, data.LastValidBlock.Number)
+	lastValidBlockNum := data.LastValidBlock.Number
+	if err := s.loader.Revert(ctx, s.OutputModuleHash(), cursor, lastValidBlockNum, s.lastFinalBlockHeight); err != nil {
+		return err
+	}
+
+	// The blocks that were waiting for a flush are either dropped or flushed
+	s.lastAppliedBlockNum = &lastValidBlockNum
+	s.flushedSinceStart = true
+	return nil
 }
 
 // runningFromTier1 reports whether the given block is being produced by live (tier1)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/lithammer/dedent"
 	sink "github.com/streamingfast/substreams-sink"
@@ -125,6 +126,36 @@ func (l *Loader) UpdateCursor(ctx context.Context, tx Tx, moduleHash string, c *
 		l.cursorTable.identifier, moduleHash, c, c.Block().Num(), c.Block().ID(),
 	))
 	return err
+}
+
+// cursorPollInterval is how often AwaitCursor reads the cursor
+const cursorPollInterval = 50 * time.Millisecond
+
+// AwaitCursor waits until c, the last cursor written, is the one that the next process reads, which some dialects do not
+// guarantee when the flush returns. It returns an error if that is not the case when ctx is done.
+func (l *Loader) AwaitCursor(ctx context.Context, moduleHash string, c *sink.Cursor) error {
+	if !l.getDialect().AsyncCursorUpdate() {
+		return nil
+	}
+
+	for {
+		cursors, err := l.GetAllCursors(ctx)
+		stored, found := cursors[moduleHash]
+		if found && stored.String() == c.String() {
+			return nil
+		}
+
+		if sleepContext(ctx, cursorPollInterval) != nil {
+			switch {
+			case err != nil:
+			case found:
+				err = fmt.Errorf("the stored cursor is at block %s", stored.Block())
+			default:
+				err = ErrCursorNotFound
+			}
+			return fmt.Errorf("cursor at block %s is still not readable after %w: %w", c.Block(), ctx.Err(), err)
+		}
+	}
 }
 
 // DeleteCursor deletes the active cursor for the given 'moduleHash'. If no cursor is active and

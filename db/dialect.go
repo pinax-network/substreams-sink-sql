@@ -28,6 +28,8 @@ type dialect interface {
 	Revert(tx Tx, ctx context.Context, l *Loader, lastValidFinalBlock uint64) error
 	OnlyInserts() bool
 	AllowPkDuplicates() bool
+	// AsyncCursorUpdate tells that an updated cursor may only be readable some time after the flush that wrote it
+	AsyncCursorUpdate() bool
 	CreateUser(tx Tx, ctx context.Context, l *Loader, username string, password string, database string, readOnly bool) error
 }
 
